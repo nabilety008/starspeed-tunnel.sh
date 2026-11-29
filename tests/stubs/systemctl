@@ -18,7 +18,8 @@ mkdir -p "$ST"
 # Units the test wants to fail on start, as a comma separated list.
 FAIL_ON_START=${FAKE_SYSTEMD_FAIL_ON_START:-}
 
-unit=$2
+unit=${2:-}
+[[ $unit != --now ]] || unit=${3:-}
 
 on()  { : >"$ST/$unit.$1"; }
 off() { rm -f "$ST/$unit.$1"; }
@@ -29,8 +30,8 @@ case $verb in
   is-active)   [[ -e $ST/$unit.active  ]] || exit 3; printf 'active\n';   exit 0 ;;
   is-enabled)  [[ -e $ST/$unit.enabled ]] || exit 1; printf 'enabled\n';  exit 0 ;;
   is-failed)   [[ -e $ST/$unit.failed  ]] || exit 1; printf 'failed\n';   exit 0 ;;
-  enable)      on  enabled;                          exit 0 ;;
-  disable)     off enabled;                          exit 0 ;;
+  enable)      on enabled; [[ ${2:-} != --now ]] || on active; exit 0 ;;
+  disable)     off enabled; [[ ${2:-} != --now ]] || off active; exit 0 ;;
   start)
     case ",${FAIL_ON_START}," in
       *",${unit},"*) off active; on failed
@@ -46,6 +47,13 @@ case $verb in
     esac
     on active; off failed; exit 0 ;;
   reset-failed) off failed; exit 0 ;;
+  list-units)
+    for f in "$ST"/*.active; do
+      [[ -f $f ]] || continue
+      name=${f##*/}; name=${name%.active}
+      [[ $name == ${4:-*} ]] && printf '%s loaded active running Stub\n' "$name"
+    done
+    exit 0 ;;
   daemon-reload) exit 0 ;;
   status)
     printf 'Unit %s: active=%s enabled=%s\n' "$unit" \

@@ -70,6 +70,7 @@ else
   t_ok "pairing temporary file is removed after CLI return"
 fi
 assert_contains "$(cat "$SSH_DIR/authorized_keys")" 'permitlisten="127.0.0.1:46101"' "lane key is limited to its allocated reverse port"
+assert_contains "$(cat "$SSH_DIR/authorized_keys")" 'command="' "new lane key is forced to a read-only health command"
 if SSH_ORIGINAL_COMMAND="enroll $pair_hash $pub64" bash -c 'source "$1" --help >/dev/null; pair_enroll_handler "$2"' _ "$SCRIPT" "$pair_id" >/dev/null 2>&1; then
   t_ok "same-key retry is idempotent"
 else

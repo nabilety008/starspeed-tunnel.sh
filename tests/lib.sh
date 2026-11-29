@@ -136,6 +136,8 @@ sandbox_new() {
   export SST_READY_INITIAL_DELAY=0
   export SST_ALLOW_NONROOT=1
   export SST_NO_APT=1
+  # Existing integration fixtures exercise the pre-1.2 menu explicitly.
+  export SST_LEGACY_MENU=1
   printf 'ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04"\n' >"$SANDBOX/os-release"
   export SST_OS_RELEASE=$SANDBOX/os-release
   export FAKE_KEYSCAN_FAIL=0

@@ -10,9 +10,9 @@ units; it does not modify Xray/3x-ui.
 
 - Four independent reverse-SSH lanes per foreign server.
 - HAProxy round-robin balancing and lane failover.
-- Guided setup for one Iran server and up to two foreign servers.
+- One fixed foreign server can manage independent tunnels to successive Iran servers.
 - Validation and timestamped backups before HAProxy changes.
-- Idempotent setup, repair and removal.
+- Idempotent setup, scoped repair, full foreign-side removal and orphan cleanup.
 - Zero-password, short-lived and single-use setup-code pairing.
 - Automatic cryptographic SSH host-key verification.
 - Automatic key authorization, lane startup and bounded readiness checks.
@@ -41,6 +41,8 @@ sudo /usr/local/sbin/starspeed-tunnel
 The installer validates the complete download and atomically installs it at
 `/usr/local/sbin/starspeed-tunnel`. Reinstallation updates only the executable;
 configuration under `/etc/starspeed-tunnel` is preserved.
+To update, rerun either Install & Run command above; active services and
+configuration are not replaced by the installer.
 
 ## Supported operating systems
 
@@ -59,41 +61,51 @@ Client -> Iran public frontend -> HAProxy -> 4 reverse-SSH lanes
        -> Foreign server -> existing Xray inbound
 ```
 
-The Iran server owns the public frontend and lane allocation. Each foreign
-server owns its SSH key, pinned Iran host key, four systemd units and Xray
-destination. Foreign servers remain isolated from one another.
+Each Iran server owns its public frontend and lane allocation. The fixed
+foreign server assigns an independent local tunnel ID to each Iran endpoint;
+that ID owns its state, pinned host key, lane key and four systemd units.
 
 ## Configuration guide
 
-1. On Iran, select `1) Setup Iran Server`, enter the public tunnel port and the
+1. On a new Iran server run `sudo /usr/local/sbin/starspeed-tunnel --iran-menu`
+   and select `1) Setup Iran Server`. Enter the public tunnel port and the
    existing foreign Xray inbound port, then copy the generated setup code.
    Internal lane ports are allocated automatically and are never user inputs.
-2. On the foreign server select `2) Setup Foreign Server` and enter only the
+2. On the fixed foreign server select `1) Create New Tunnel` and enter only the
    Iran IP/hostname and the one-time setup code. The code expires after ten
-   minutes and is bound to that node, its ports and Iran's SSH identity.
+   minutes and is bound to the Iran slot, ports and SSH identity. Local IDs
+   are allocated separately, so a later Iran server can reuse Iran slot 1.
 3. The tool verifies the SSH host key, enrolls a dedicated lane key through a
-   forced command that has no shell access, starts the lanes,
-   starts only that node's lanes, and verifies the reverse listeners, HAProxy,
+   forced command with no shell access, starts only that tunnel's lanes, and verifies the reverse listeners, HAProxy,
    frontend and TCP path automatically. WebSocket is also probed when detected.
-4. `Tunnel Ready` is printed only after all required checks pass. Menu option
-   `3` remains available solely for advanced recovery.
+4. Use `3) Delete Tunnel Completely` to remove one foreign-side tunnel even if
+   its old Iran server is gone. This removes its units, processes, state, key
+   and host pin, but cannot remove files on an inaccessible Iran server.
+   Use `6) Cleanup Orphaned Services` for leftover local resources.
 
-The Xray inbound must already exist and be listening. Setup codes contain port
-allocation only—never credentials or private keys.
+The Xray inbound must already exist and be listening. The setup code contains
+a short-lived pairing credential: keep it private and obtain a fresh code if
+it expires. The panel subscription must point to the **Iran public frontend**,
+not the foreign Xray inbound port; this tool does not edit 3x-ui subscriptions.
 
 ## Advanced usage
 
-| Menu | Action |
+| Foreign menu | Action |
 | --- | --- |
-| `1` | Configure the Iran frontend and HAProxy lanes |
-| `2` | Configure a foreign server from a setup code |
-| `3` | Authorize a foreign SSH public key on Iran |
-| `4` | Show read-only tunnel status |
-| `5` | Diagnose first, then offer scoped repairs |
-| `6` | Remove one foreign tunnel |
-| `7` | Show built-in help |
-| `8` | Show language compatibility information |
-| `9` | Remove only StarSpeed-managed files |
+| `1` | Create New Tunnel |
+| `2` | List All Tunnels |
+| `3` | Delete Tunnel Completely (foreign side, no Iran access required) |
+| `4` | Tunnel Status (remote listeners and transport, not just systemd) |
+| `5` | Repair Tunnel |
+| `6` | Cleanup Orphaned Services |
+| `7` | Exit |
+
+Existing Iran installations retain their legacy setup menu. On a fresh Iran
+server, use `--iran-menu`. If SSH 22 is unreachable from abroad and 443 is
+free, run the Iran setup with `SST_IRAN_SSH_PORT=443` and transfer the **new**
+setup code. This creates a key-only control listener with a dedicated
+authorized-keys file and an `ExecStartPre` for `/run/sshd`; `ssh.socket` and
+SSH 22 are not changed. Open control 443 in any external firewall manually.
 
 Useful options:
 
@@ -102,6 +114,7 @@ sudo /usr/local/sbin/starspeed-tunnel --status
 sudo /usr/local/sbin/starspeed-tunnel --setup-code 1
 sudo /usr/local/sbin/starspeed-tunnel --role
 sudo /usr/local/sbin/starspeed-tunnel --help
+sudo env SST_IRAN_SSH_PORT=443 /usr/local/sbin/starspeed-tunnel --iran-menu
 ```
 
 The CLI is English-only. `--lang en` works normally; `--lang fa` remains
@@ -120,14 +133,16 @@ its assigned node; retries with that same key are idempotent.
 
 ## Troubleshooting
 
-1. Run menu option `4) Tunnel Status`.
+1. Run menu option `4) Tunnel Status`. `TRANSPORT READY` verifies remote
+   listeners and the public path, **not** VLESS authentication. Use an
+   authorized client for a real end-to-end VPN test.
 2. Validate HAProxy if its service or frontend is down:
 
    ```bash
    sudo haproxy -c -f /etc/haproxy/haproxy.cfg
    ```
 
-3. Use menu option `5) Diagnose & Repair` to rebuild managed fragments or units
+3. Use menu option `5) Repair Tunnel` to rebuild scoped units
    from saved state, or restore a known-good backup.
 
 Common causes:
@@ -135,6 +150,10 @@ Common causes:
 - `nothing is listening on 127.0.0.1:<port>`: the foreign Xray inbound is not
   listening; StarSpeed does not create or alter it.
 - `Lane N: DOWN`: inspect the corresponding foreign systemd lane service.
+- `Iran SSH port 22 is unreachable`: if 443 is free on Iran, configure the
+  dedicated 443 control listener there and generate a new setup code.
+- `Missing privilege separation directory: /run/sshd`: update to v1.2.0;
+  its dedicated control unit recreates this directory before every start.
 - `host key not pinned`: verify the displayed SHA256 fingerprint out of band;
   unknown or changed keys are never accepted automatically.
 - `automatic SSH authorization failed`: load an existing Iran administrative

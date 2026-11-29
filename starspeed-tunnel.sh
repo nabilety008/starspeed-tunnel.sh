@@ -17,7 +17,7 @@
 set -Eeuo pipefail
 
 APP=starspeed-tunnel
-VERSION=1.1.0
+VERSION=1.2.0
 
 # ---------------------------------------------------------------------------
 # Paths and tools. Every path and external tool can be overridden through the
@@ -49,12 +49,15 @@ HOST_KEY_PUB=${SST_HOST_KEY_PUB:-/etc/ssh/ssh_host_ed25519_key.pub}
 PAIR_HANDLER=${SST_PAIR_HANDLER:-/usr/local/sbin/$APP}
 PAIR_TTL=${SST_PAIR_TTL:-600}
 PAIR_DIR=${SST_PAIR_DIR:-$SST_BASE/pairings}
+CONTROL_AUTH=${SST_CONTROL_AUTH:-$SST_BASE/ssh-control-authorized_keys}
 
 # Lane / frontend allocation defaults. Ports are *scanned* from here, never
 # hard-coded per foreign.
 LANE_SCAN_BASE=${SST_LANE_SCAN_BASE:-46000}
 LANE_SCAN_STEP=${SST_LANE_SCAN_STEP:-100}
 IRAN_SSH_PORT=${SST_IRAN_SSH_PORT:-22}
+SC_LOCAL_ID=''
+NEW_TUNNEL_ID=''
 
 SETUP_CODE_VERSION=2
 HAPROXY_BEGIN='# >>> starspeed-tunnel managed includes >>>'
@@ -285,6 +288,10 @@ require_cmd() {
 # ---------------------------------------------------------------------------
 valid_index() { [[ $1 == 1 || $1 == 2 ]]; }
 
+# Iran setup codes retain their legacy 1/2 slots. A fixed foreign server may
+# manage many successive Iran servers, so its local resource ID is separate.
+valid_tunnel_id() { [[ ${1:-} =~ ^[1-9][0-9]{0,2}$ ]]; }
+
 valid_port() {
   local p=$1
   [[ $p =~ ^[0-9]+$ ]] || return 1
@@ -440,10 +447,11 @@ backup_file() {
   local src=$1
   [[ -e $src ]] || return 0
   local dst
-  if ! ensure_owned_dir "$SST_BACKUP" 755; then
+  if ! ensure_owned_dir "$SST_BACKUP" 700; then
     err "backup directory is unavailable: $SST_BACKUP"
     return 1
   fi
+  chmod 700 "$SST_BACKUP" || return 1
   dst="$SST_BACKUP/$(basename "$src").$(date -u '+%Y%m%dT%H%M%S').$$.$RANDOM"
   if ! cp -a -- "$src" "$dst"; then
     err "backup failed: $src -> $dst"
@@ -615,13 +623,65 @@ configured_foreigns() {
   done
 }
 
+tunnel_id_available() {
+  local idx=$1 j
+  valid_tunnel_id "$idx" || return 1
+  [[ ! -e $(state_file "$idx") && ! -e $(ssh_key_path "$idx") &&
+     ! -e $(ssh_key_path "$idx").pub && ! -e $(known_hosts_path "$idx") ]] || return 1
+  for j in 1 2 3 4; do
+    [[ ! -e $(unit_file "$idx" "$j") ]] || return 1
+    [[ $(systemctl_is_active "$APP-f$idx-lane$j.service") != active ]] || return 1
+  done
+}
+
+next_tunnel_id() {
+  local idx
+  for ((idx=1; idx<=999; idx++)); do
+    if tunnel_id_available "$idx"; then printf '%s\n' "$idx"; return 0; fi
+  done
+  return 1
+}
+
+matching_tunnel_id() {
+  local ip=$1 frontend=$2 inbound=$3 remote_id=$4 idx saved_remote
+  for idx in $(configured_foreigns); do
+    state_valid "$idx" || continue
+    saved_remote=$(state_get "$idx" REMOTE_ID || printf '%s' "$idx")
+    if [[ $(state_get "$idx" IRAN_IP || true) == "$ip" &&
+          $(state_frontend "$idx") == "$frontend" &&
+          $(state_inbound "$idx") == "$inbound" &&
+          $saved_remote == "$remote_id" ]]; then
+      printf '%s\n' "$idx"
+      return 0
+    fi
+  done
+  return 1
+}
+
+tunnel_ports_conflict() {
+  local ip=$1 frontend=$2 current=$3; shift 3
+  local -a proposed=("$@") existing=()
+  local idx a b
+  for idx in $(configured_foreigns); do
+    [[ $idx == "$current" ]] && continue
+    state_valid "$idx" || continue
+    [[ $(state_get "$idx" IRAN_IP || true) == "$ip" ]] || continue
+    [[ $(state_frontend "$idx") != "$frontend" ]] || return 0
+    mapfile -t existing < <(state_lanes "$idx")
+    for a in "${proposed[@]}"; do
+      for b in "${existing[@]}"; do [[ $a != "$b" ]] || return 0; done
+    done
+  done
+  return 1
+}
+
 foreign_count() { configured_foreigns | grep -c . || true; }
 
 # A state file is only trusted if it parses cleanly.
 state_valid() {
   local idx=$1
   state_exists "$idx" || return 1
-  valid_index "$idx" || return 1
+  valid_tunnel_id "$idx" || return 1
   valid_port "$(state_frontend "$idx")" || return 1
   local inbound
   inbound=$(state_inbound "$idx") || return 1
@@ -640,6 +700,11 @@ state_valid() {
 b64enc() { openssl base64 -A 2>/dev/null || base64 -w0; }
 b64dec() { openssl base64 -d -A 2>/dev/null || base64 -d; }
 
+pair_auth_file_for_port() {
+  if [[ ${1:-22} == 443 ]]; then printf '%s\n' "$CONTROL_AUTH"
+  else printf '%s\n' "$SST_SSH_DIR/authorized_keys"; fi
+}
+
 # Pairing uses a short-lived SSH key whose forced command can only enroll the
 # dedicated lane key for the exact node/ports in this code.  It cannot open a
 # shell or forward traffic.  The Iran SSH host-key fingerprint is embedded so
@@ -653,13 +718,15 @@ pair_config_hash() {
 
 cleanup_expired_pairings() {
   [[ -d $PAIR_DIR ]] || return 0
-  local f expiry id now; now=$(date +%s)
+  local f expiry id now auth port; now=$(date +%s)
   for f in "$PAIR_DIR"/*.env; do
     [[ -f $f ]] || continue
     expiry=$(awk -F= '$1=="EXPIRY"{print $2}' "$f")
     id=$(basename "$f" .env)
     if [[ $expiry =~ ^[0-9]+$ ]] && (( expiry < now )); then
-      sed -i "/starspeed-pair-$id$/d" "$SST_SSH_DIR/authorized_keys" 2>/dev/null || true
+      port=$(awk -F= '$1=="SSH_PORT"{print $2}' "$f")
+      auth=$(pair_auth_file_for_port "${port:-22}")
+      sed -i "/starspeed-pair-$id$/d" "$auth" 2>/dev/null || true
       rm -f -- "$PAIR_DIR/$id" "$PAIR_DIR/$id.pub" "$PAIR_DIR/$id.env" "$PAIR_DIR/$id.used"
     fi
   done
@@ -678,12 +745,13 @@ create_pairing() {
   fp=$($SSH_KEYGEN -lf "$HOST_KEY_PUB" -E sha256 | awk '{print $2}')
   [[ $fp == SHA256:* ]] || { rm -f -- "$key" "$key.pub"; return 1; }
   {
-    printf 'FOREIGN=%s\nFRONTEND=%s\nINBOUND=%s\nEXPIRY=%s\nCONFIG_HASH=%s\n' \
-      "$idx" "$(state_frontend "$idx")" "$(state_inbound "$idx")" "$expiry" "$hash"
+    printf 'FOREIGN=%s\nFRONTEND=%s\nINBOUND=%s\nEXPIRY=%s\nCONFIG_HASH=%s\nSSH_PORT=%s\n' \
+      "$idx" "$(state_frontend "$idx")" "$(state_inbound "$idx")" "$expiry" "$hash" "$IRAN_SSH_PORT"
     local j; for j in 1 2 3 4; do printf 'LANE%s=%s\n' "$j" "$(state_get "$idx" "LANE$j")"; done
   } >"$PAIR_DIR/$id.env"
   chmod 600 "$PAIR_DIR/$id.env"
-  auth="$SST_SSH_DIR/authorized_keys"; touch "$auth"; chmod 600 "$auth"
+  auth=$(pair_auth_file_for_port "$IRAN_SSH_PORT"); ensure_owned_dir "$(dirname "$auth")" 700 || return 1
+  touch "$auth"; chmod 600 "$auth"
   backup_file "$auth" >/dev/null || { rm -f -- "$key" "$key.pub" "$PAIR_DIR/$id.env"; return 1; }
   tmp="$auth.tmp.$$"
   grep -v "starspeed-pair-$id$" "$auth" >"$tmp" || true
@@ -1061,12 +1129,48 @@ check_frontend_port() {
   return 0
 }
 
+ensure_iran_ssh_control() {
+  valid_port "$IRAN_SSH_PORT" || { err "invalid Iran SSH control port"; return 1; }
+  [[ $IRAN_SSH_PORT != 443 ]] && return 0
+  local unit="$SST_SD/$APP-sshd-443.service" tmp
+  if port_in_use 443 && [[ ! -f $unit ]]; then
+    err "port 443 is occupied; preserving its existing service"
+    return 1
+  fi
+  command -v sshd >/dev/null 2>&1 || { err "openssh-server is required for SSH control on 443"; return 1; }
+  ensure_owned_dir "$(dirname "$CONTROL_AUTH")" 700 || return 1
+  touch "$CONTROL_AUTH"; chmod 600 "$CONTROL_AUTH"
+  tmp=$(mktemp "${TMPDIR:-/tmp}/$APP.sshd.XXXXXX") || return 1
+  cat >"$tmp" <<EOF
+[Unit]
+Description=StarSpeed SSH control on 443 (leaves ssh.socket and SSH 22 untouched)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -m 0755 /run/sshd
+ExecStart=$(command -v sshd) -D -e -p 443 -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=prohibit-password -o AllowTcpForwarding=remote -o GatewayPorts=no -o X11Forwarding=no -o AllowAgentForwarding=no -o PermitTTY=no -o AuthorizedKeysFile=$CONTROL_AUTH
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+  if [[ -f $unit ]] && ! cmp -s "$tmp" "$unit"; then backup_file "$unit" >/dev/null || { rm -f "$tmp"; return 1; }; fi
+  if [[ ! -f $unit ]] || ! cmp -s "$tmp" "$unit"; then install -m 644 "$tmp" "$unit" || { rm -f "$tmp"; return 1; }; fi
+  rm -f -- "$tmp"
+  "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || return 1
+  "$SYSTEMCTL" enable --now "$APP-sshd-443.service" >/dev/null 2>&1 || return 1
+  [[ $(systemctl_is_active "$APP-sshd-443.service") == active ]] || { err "SSH 443 control did not start"; return 1; }
+  ok "SSH control 443 is running; ssh.socket and SSH 22 were not changed"
+}
+
 menu_setup_iran() {
   step "$(t iran.title)"
   info "$(t iran.intro)"
   hr
   require_cmd awk sed grep
   ensure_pkgs
+  ensure_iran_ssh_control || return 1
 
   info "The frontend port is the public port clients on Iran connect to."
   hr
@@ -1208,7 +1312,7 @@ menu_setup_iran() {
 menu_authorize_key() {
   step "Authorize a foreign server's SSH public key (run this on Iran)"
   local dir=$SST_SSH_DIR key reply added=0
-  local auth="$dir/authorized_keys"
+  local auth; auth=$(pair_auth_file_for_port "$IRAN_SSH_PORT")
 
   if ! id -u nobody >/dev/null 2>&1 && ! grep -qE '^sshd' /etc/passwd 2>/dev/null; then
     warn "no sshd account found; is openssh-server installed?"
@@ -1216,6 +1320,7 @@ menu_authorize_key() {
 
   mkdir -p "$dir"
   chmod 700 "$dir"
+  ensure_owned_dir "$(dirname "$auth")" 700 || return 1
   touch "$auth"
   chmod 600 "$auth"
   info "Authorized keys file: $auth"
@@ -1261,9 +1366,11 @@ ssh_key_path() { printf '%s/%s_f%s' "$SST_SSH_DIR" "$APP" "$1"; }
 known_hosts_path() { printf '%s/%s_iran%s' "$SST_SSH_DIR" "$APP" "$1"; }
 
 pair_enroll_handler() (
-  local id=$1 meta="$PAIR_DIR/$1.env" used="$PAIR_DIR/$1.used" cmd action hash payload tmp='' pub blob keyhash auth j opts lock='' lock_path
+  local id=$1 meta="$PAIR_DIR/$1.env" used="$PAIR_DIR/$1.used" cmd action hash payload tmp='' pub blob keyhash auth port remote_id j opts lock='' lock_path
   trap '[[ -z $tmp ]] || rm -f -- "$tmp"; [[ -z $lock ]] || rmdir "$lock" 2>/dev/null || true' EXIT
   [[ $id =~ ^[a-f0-9]{24}$ && -r $meta ]] || die "invalid or expired pairing"
+  port=$(awk -F= '$1=="SSH_PORT"{print $2}' "$meta")
+  auth=$(pair_auth_file_for_port "${port:-22}")
   cmd=${SSH_ORIGINAL_COMMAND:-}; read -r action hash payload <<<"$cmd"
   [[ $hash == "$(awk -F= '$1=="CONFIG_HASH"{print $2}' "$meta")" ]] || die "pairing configuration mismatch"
   (( $(date +%s) <= $(awk -F= '$1=="EXPIRY"{print $2}' "$meta") )) || die "pairing expired"
@@ -1283,7 +1390,7 @@ pair_enroll_handler() (
   fi
   if [[ $action == ack ]]; then
     [[ -r $used && $(cat "$used") == "$keyhash" ]] || die "pairing acknowledgement rejected"
-    auth="$SST_SSH_DIR/authorized_keys"; sed -i "/starspeed-pair-$id$/d" "$auth"
+    sed -i "/starspeed-pair-$id$/d" "$auth"
     rm -f -- "$PAIR_DIR/$id" "$PAIR_DIR/$id.pub" "$meta" "$used"
     info "PAIRING_CONSUMED"; return 0
   fi
@@ -1299,12 +1406,29 @@ pair_enroll_handler() (
     [[ $(cat "$used") == "$keyhash" ]] || die "pairing code already used"
     info "PAIRING_OK"; return 0
   fi
-  auth="$SST_SSH_DIR/authorized_keys"; opts='restrict,port-forwarding'
+  remote_id=$(awk -F= '$1=="FOREIGN"{print $2}' "$meta")
+  valid_index "$remote_id" || die "invalid paired Iran slot"
+  opts="command=\"$PAIR_HANDLER --lane-health $remote_id\",restrict,port-forwarding"
   for j in 1 2 3 4; do opts+=",permitlisten=\"127.0.0.1:$(awk -F= -v k="LANE$j" '$1==k{print $2}' "$meta")\""; done
   awk -v b="$blob" '{for(i=1;i<=NF;i++) if($i==b) found=1} END{exit !found}' "$auth" || printf '%s %s\n' "$opts" "$pub" >>"$auth"
   printf '%s\n' "$keyhash" >"$used"; chmod 600 "$used" "$auth"
   info "PAIRING_OK"
 )
+
+# This is the only command a newly enrolled lane key may execute. Reverse
+# forwarding with ssh -N still works, but the key cannot run a root shell.
+lane_health_handler() {
+  local idx=$1 j lane frontend
+  valid_index "$idx" && state_valid "$idx" || return 1
+  frontend=$(state_frontend "$idx")
+  "$HAPROXY" -c -f "$SST_HC" >/dev/null 2>&1 || return 1
+  tcp_forward_healthy 127.0.0.1 "$frontend" || return 1
+  for j in 1 2 3 4; do
+    lane=$(state_get "$idx" "LANE$j") || return 1
+    local_listening "$lane" || return 1
+  done
+  printf 'LANE_HEALTH_OK\n'
+}
 
 pairing_known_hosts() {
   local idx=$1 host=$2 port=$3 kh tmp fps
@@ -1317,7 +1441,7 @@ pairing_known_hosts() {
 
 pairing_ssh() {
   local action=$1 host=$2 port=$3 pairkey=$4 pub=$5 payload kh
-  payload=$(base64 <"$pub" | tr -d '\n'); kh=$(known_hosts_path "$SC_IDX")
+  payload=$(base64 <"$pub" | tr -d '\n'); kh=$(known_hosts_path "${SC_LOCAL_ID:-$SC_IDX}")
   "$SSH" -i "$pairkey" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$kh" -p "$port" "root@$host" "$action $SC_PAIR_HASH $payload"
 }
@@ -1673,15 +1797,22 @@ menu_setup_foreign() {
     info "or '4) Tunnel Status' to view it without changing anything."
     return 1
   fi
-  idx=$SC_IDX
-  ok "$(t foreign.code_ok "$idx")"
+  if idx=$(matching_tunnel_id "$ip" "$SC_FRONTEND" "$SC_INBOUND" "$SC_IDX"); then
+    ok "matching tunnel #$idx found; retrying without creating a duplicate"
+  else
+    idx=$(next_tunnel_id) || { err "no free local tunnel ID; run orphan cleanup"; return 1; }
+    NEW_TUNNEL_ID=$idx
+    ok "allocated independent local tunnel #$idx (Iran slot $SC_IDX)"
+  fi
+  SC_LOCAL_ID=$idx
 
   if state_valid "$idx"; then
     warn "$(t foreign.already "$idx"):"
     info "  iran  : $(state_get "$idx" IRAN_IP 2>/dev/null || echo '?')"
     [[ $ADVANCED_STATUS == 1 ]] && info "  internal lanes: $(state_lanes "$idx" | tr '\n' ' ')"
     info "  xray  : $(state_inbound "$idx")"
-    [[ $(state_frontend "$idx") == "$SC_FRONTEND" && $(state_inbound "$idx") == "$SC_INBOUND" ]] || {
+    [[ $(state_frontend "$idx") == "$SC_FRONTEND" && $(state_inbound "$idx") == "$SC_INBOUND" &&
+       $(state_lanes "$idx" | tr '\n' ' ') == "${SC_LANES[*]} " ]] || {
       err "existing foreign state differs; refusing to overwrite it"; return 1; }
     info "matching existing state; retrying idempotently"
   fi
@@ -1693,8 +1824,19 @@ menu_setup_foreign() {
   inbound=$SC_INBOUND
   [[ $inbound != 0 ]] || { err "fresh zero-password setup code must include the Xray inbound port"; return 1; }
   sshport=$SC_SSH_PORT
+  if ! tcp_forward_healthy "$ip" "$sshport"; then
+    err "Iran SSH port $sshport is unreachable from this foreign server"
+    if [[ $sshport == 22 ]] && tcp_forward_healthy "$ip" 443; then
+      warn "port 443 is reachable; on Iran run SST_IRAN_SSH_PORT=443 with Setup Iran and generate a fresh code"
+    fi
+    return 1
+  fi
   lane_arr=("${SC_LANES[@]}")
   lanes="${lane_arr[*]}"
+  if tunnel_ports_conflict "$ip" "$SC_FRONTEND" "$idx" "${lane_arr[@]}"; then
+    err "this Iran endpoint conflicts with another saved tunnel's frontend or lane ports"
+    return 1
+  fi
 
   hr
   step "$(t foreign.summary)"
@@ -1712,12 +1854,14 @@ menu_setup_foreign() {
     return 1
   fi
 
+  state_exists "$idx" && backup_file "$(state_file "$idx")" >/dev/null
   write_state "$idx" "$SC_FRONTEND" "$inbound" "${lane_arr[@]}"
   # Persist the Iran endpoint for status/repair; it is a validated host.
   local f
   f=$(state_file "$idx")
   printf 'IRAN_IP=%s\n' "$ip" >>"$f"
   printf 'IRAN_SSH_PORT=%s\n' "$sshport" >>"$f"
+  printf 'REMOTE_ID=%s\n' "$SC_IDX" >>"$f"
   chmod 600 "$f"
   set_role foreign
 
@@ -1816,6 +1960,29 @@ lane_state() {
   fi
 }
 
+foreign_transport_healthy() {
+  local idx=$1 ip sshport frontend inbound key kh cmd j lane ws_path
+  state_valid "$idx" || return 1
+  ip=$(state_get "$idx" IRAN_IP) || return 1
+  sshport=$(state_get "$idx" IRAN_SSH_PORT || printf '%s' "$IRAN_SSH_PORT")
+  frontend=$(state_frontend "$idx"); inbound=$(state_inbound "$idx")
+  key=$(ssh_key_path "$idx"); kh=$(known_hosts_path "$idx")
+  [[ -f $key && -s $kh ]] || return 1
+  local_listening "$inbound" || return 1
+  cmd="haproxy -c -f /etc/haproxy/haproxy.cfg >/dev/null 2>&1 && timeout 3 bash -c '</dev/tcp/127.0.0.1/$frontend'"
+  for j in 1 2 3 4; do
+    lane=$(state_get "$idx" "LANE$j") || return 1
+    cmd+=" && ss -H -lnt | grep -Fq '127.0.0.1:$lane '"
+  done
+  "$SSH" -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes \
+    -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$kh" -p "$sshport" "root@$ip" "$cmd" >/dev/null 2>&1 || return 1
+  tcp_forward_healthy "$ip" "$frontend" || return 1
+  if ws_path=$(detect_local_ws_path "$inbound"); then
+    verify_public_websocket "$ip" "$frontend" "$ws_path" || return 1
+  fi
+}
+
 show_foreign_status() {
   local idx=$1 frontend inbound j lanes_ready=1 svc role
 
@@ -1882,14 +2049,22 @@ show_foreign_status() {
       printf '  Local Xray inbound: %sNOT listening%s on 127.0.0.1:%s\n' "$C_YELLOW" "$C_RESET" "$inbound"
       lanes_ready=0
     fi
+    if (( lanes_ready )); then
+      if foreign_transport_healthy "$idx"; then
+        printf '  Remote HAProxy + 4 reverse listeners + public transport: %sPASS%s\n' "$C_GREEN" "$C_RESET"
+      else
+        printf '  Remote HAProxy/lanes/public transport: %sNOT VERIFIED%s\n' "$C_YELLOW" "$C_RESET"
+        lanes_ready=0
+      fi
+    fi
   fi
 
   if (( lanes_ready )); then
-    printf '  Tunnel Status: %sREADY%s\n' "$C_GREEN" "$C_RESET"
+    printf '  Tunnel Status: %sTRANSPORT READY%s (VLESS authentication requires a test client)\n' "$C_GREEN" "$C_RESET"
   else
     printf '  Tunnel Status: %sDEGRADED%s\n' "$C_YELLOW" "$C_RESET"
   fi
-  return 0
+  (( lanes_ready ))
 }
 
 menu_status() {
@@ -1942,7 +2117,7 @@ menu_status() {
   done
   info ""
   info "Public keys of foreign servers configured on this host:"
-  for idx in 1 2; do
+  for idx in $(configured_foreigns); do
     k=$(ssh_key_path "$idx")
     [[ -f $k.pub ]] && printf '  foreign #%s: %s\n' "$idx" "$(cat "$k.pub")"
   done
@@ -2082,6 +2257,13 @@ repair_foreign() {
     info "Re-run '2) Add / Setup Foreign' to set it again."
     return 1
   fi
+  if ! tcp_forward_healthy "$ip" "$sshport"; then
+    err "Iran SSH control $ip:$sshport is unreachable; no lane units were changed"
+    if [[ $sshport == 22 ]] && tcp_forward_healthy "$ip" 443; then
+      warn "443 is reachable; prepare Iran SSH 443 and a fresh signed setup code before recreating this tunnel"
+    fi
+    return 1
+  fi
 
   # 1. local Xray destination
   if local_listening "$inb"; then
@@ -2094,9 +2276,7 @@ repair_foreign() {
 
   # 2. key material
   ensure_ssh_key "$idx" || return 1
-  ensure_known_hosts "$idx" "$ip" "$sshport" || {
-    warn "host key could not be refreshed"
-  }
+  ensure_known_hosts "$idx" "$ip" "$sshport" || return 1
 
   # 3. units
   local need_units=0
@@ -2135,6 +2315,14 @@ repair_foreign() {
   done
 
   "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+  if ! foreign_transport_healthy "$idx"; then
+    warn "remote listeners or public transport are still unhealthy"
+    if confirm "Restart only this tunnel's four lane services and retest?"; then
+      enable_units "$idx" || return 1
+      foreign_transport_healthy "$idx" || { err "repair did not restore the tunnel transport"; return 1; }
+      ok "this tunnel's transport recovered"
+    fi
+  fi
   return 0
 }
 
@@ -2232,6 +2420,130 @@ menu_remove_foreign() {
   (( removed )) && ok "foreign #$idx removed" || ok "foreign #$idx state cleared (nothing was running)"
   info "Xray / 3x-ui and any 'Direct' configuration were not modified."
   return 0
+}
+
+# Foreign-side lifecycle owns only namespaced local resources. Iran may already
+# be gone, so deletion never waits for a remote login and never touches Xray.
+stop_tunnel_processes() {
+  local idx=$1 key pid comm args
+  key=$(ssh_key_path "$idx")
+  while read -r pid comm args; do
+    [[ $comm == ssh && $args == *" -i $key "* && $args == *" -R 127.0.0.1:"* ]] || continue
+    kill -TERM "$pid" 2>/dev/null || true
+  done < <(ps -eo pid=,comm=,args= 2>/dev/null || true)
+}
+
+delete_tunnel_local() {
+  local idx=$1 j svc unit f
+  valid_tunnel_id "$idx" || { err "invalid tunnel ID"; return 1; }
+  for j in 1 2 3 4; do
+    unit=$(unit_file "$idx" "$j")
+    [[ ! -f $unit ]] || backup_file "$unit" >/dev/null || return 1
+  done
+  # Do not copy the dedicated private key into backups: a complete deletion
+  # must remove all usable copies of that credential.
+  for f in "$(state_file "$idx")" "$(ssh_key_path "$idx").pub" "$(known_hosts_path "$idx")"; do
+    [[ ! -f $f ]] || backup_file "$f" >/dev/null || return 1
+  done
+  for j in 1 2 3 4; do
+    svc="$APP-f$idx-lane$j.service"
+    "$SYSTEMCTL" disable --now "$svc" >/dev/null 2>&1 || true
+    "$SYSTEMCTL" stop "$svc" >/dev/null 2>&1 || true
+    [[ $(systemctl_is_active "$svc") != active ]] || { err "$svc is still active; refusing to delete its key"; return 1; }
+  done
+  stop_tunnel_processes "$idx"
+  for j in 1 2 3 4; do rm -f -- "$(unit_file "$idx" "$j")"; done
+  "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || return 1
+  rm -f -- "$(state_file "$idx")" "$(ssh_key_path "$idx")" "$(ssh_key_path "$idx").pub" "$(known_hosts_path "$idx")"
+  ok "local tunnel #$idx removed: services, processes, state, dedicated key and host pin"
+  info "Remote Iran resources were not changed; old Iran may be inaccessible. Xray and shared resources were untouched."
+}
+
+orphan_tunnel_ids() {
+  local f name idx
+  {
+  for f in "$SST_STATE"/foreign-*.env "$SST_SD"/"$APP"-f*-lane*.service "$SST_SSH_DIR"/"$APP"_f* "$SST_SSH_DIR"/"$APP"_iran*; do
+    [[ -f $f ]] || continue
+    name=${f##*/}; idx=''
+    if [[ $name =~ ^foreign-([0-9]+)\.env$ ]]; then idx=${BASH_REMATCH[1]}; fi
+    if [[ $name =~ ^${APP}-f([0-9]+)-lane[1-4]\.service$ ]]; then idx=${BASH_REMATCH[1]}; fi
+    if [[ $name =~ ^${APP}_f([0-9]+)(\.pub)?$ ]]; then idx=${BASH_REMATCH[1]}; fi
+    if [[ $name =~ ^${APP}_iran([0-9]+)$ ]]; then idx=${BASH_REMATCH[1]}; fi
+    valid_tunnel_id "$idx" || continue
+    state_valid "$idx" || printf '%s\n' "$idx"
+  done
+  "$SYSTEMCTL" list-units --all --no-legend "$APP-f*-lane*.service" 2>/dev/null |
+    grep -oE "$APP-f[0-9]+-lane[1-4]\\.service" | while read -r name; do
+      if [[ $name =~ ^${APP}-f([0-9]+)-lane[1-4]\.service$ ]]; then
+        idx=${BASH_REMATCH[1]}
+        if valid_tunnel_id "$idx" && ! state_valid "$idx"; then printf '%s\n' "$idx"; fi
+      fi
+    done
+  } | sort -n -u
+}
+
+ask_tunnel_id() {
+  local __target=$1 input
+  while :; do
+    prompt_read input "Tunnel ID (1-999)"
+    prompt_exhausted "Tunnel ID (1-999)"
+    if valid_tunnel_id "$input"; then printf -v "$__target" '%s' "$input"; return 0; fi
+    warn "enter a tunnel ID from 1 to 999"
+  done
+}
+
+menu_create_tunnel() {
+  NEW_TUNNEL_ID=''
+  if menu_setup_foreign; then NEW_TUNNEL_ID=''; return 0; fi
+  if [[ -n $NEW_TUNNEL_ID ]]; then
+    warn "setup failed; cleaning local resources for new tunnel #$NEW_TUNNEL_ID"
+    delete_tunnel_local "$NEW_TUNNEL_ID" || return 1
+    NEW_TUNNEL_ID=''
+  fi
+  return 1
+}
+
+menu_list_tunnels() {
+  local idx any=0
+  for idx in $(configured_foreigns); do
+    valid_tunnel_id "$idx" || continue
+    any=1
+    printf '#%s  Iran=%s  public=%s  Xray=%s\n' "$idx" \
+      "$(state_get "$idx" IRAN_IP || echo '?')" \
+      "$(state_get "$idx" FRONTEND || echo '?')" \
+      "$(state_get "$idx" INBOUND || echo '?')"
+  done
+  (( any )) || info "No tunnels are configured."
+}
+
+menu_delete_tunnel() {
+  local idx
+  menu_list_tunnels
+  ask_tunnel_id idx
+  if ! state_exists "$idx" && ! grep -qx "$idx" < <(orphan_tunnel_ids); then
+    warn "tunnel #$idx has no local resources"; return 0
+  fi
+  confirm "Delete ONLY local resources of tunnel #$idx (works without Iran access)?" || return 0
+  delete_tunnel_local "$idx"
+}
+
+menu_cleanup_orphans() {
+  local idx any=0
+  for idx in $(orphan_tunnel_ids); do
+    any=1
+    warn "orphaned StarSpeed resources for tunnel #$idx"
+    confirm "Remove orphaned resources of #$idx?" && delete_tunnel_local "$idx"
+  done
+  (( any )) || info "No orphaned StarSpeed tunnel resources found."
+}
+
+menu_repair_one() {
+  local idx
+  menu_list_tunnels
+  ask_tunnel_id idx
+  state_valid "$idx" || { err "tunnel #$idx state is missing or invalid"; return 1; }
+  repair_foreign "$idx"
+  show_foreign_status "$idx"
 }
 
 haproxy_active_command_available() { command -v "$HAPROXY" >/dev/null 2>&1; }
@@ -2403,6 +2715,29 @@ menu_settings() {
   esac
 }
 
+foreign_main_menu() {
+  local choice
+  while :; do
+    hr
+    printf '%sStarSpeed Tunnel v%s — foreign-server management%s\n' "$C_BOLD" "$VERSION" "$C_RESET"
+    printf '  1) Create New Tunnel\n  2) List All Tunnels\n  3) Delete Tunnel Completely\n'
+    printf '  4) Tunnel Status\n  5) Repair Tunnel\n  6) Cleanup Orphaned Services\n  7) Exit\n'
+    hr
+    prompt_read choice "Select"
+    case $choice in
+      1) menu_create_tunnel || warn "tunnel creation failed; local partial resources were cleaned" ;;
+      2) menu_list_tunnels ;;
+      3) menu_delete_tunnel ;;
+      4) menu_status || true ;;
+      5) menu_repair_one || true ;;
+      6) menu_cleanup_orphans ;;
+      7|0|"") return 0 ;;
+      *) warn "invalid menu choice" ;;
+    esac
+    if [[ -t 0 ]]; then read -r -p "Press Enter to continue..." _ || true; fi
+  done
+}
+
 main() {
   case ${1:-} in
     --help|-h)    usage; return 0 ;;
@@ -2413,6 +2748,12 @@ main() {
       pair_enroll_handler "${2:-}"
       return $?
       ;;
+    --lane-health)
+      require_root
+      lane_health_handler "${2:-}"
+      return $?
+      ;;
+    --iran-menu) SST_LEGACY_MENU=1 ;;
     --lang)
       case ${2:-} in
         en) printf '%s\n' en >"${SST_BASE:-/etc/$APP}/lang" 2>/dev/null \
@@ -2449,6 +2790,11 @@ main() {
       ;;
   esac
 
+  if [[ ${SST_LEGACY_MENU:-0} != 1 && $(get_role) != iran ]]; then
+    foreign_main_menu
+    return $?
+  fi
+
   local choice
   while :; do
     hr
@@ -2479,11 +2825,11 @@ main() {
 
     case $choice in
       1) menu_setup_iran ;;
-      2) menu_setup_foreign ;;
+      2) menu_create_tunnel ;;
       3) menu_authorize_key ;;
       4) menu_status ;;
       5) menu_repair ;;
-      6) menu_remove_foreign ;;
+      6) if [[ $(get_role) == foreign ]]; then menu_delete_tunnel; else menu_remove_foreign; fi ;;
       7) menu_help ;;
       8) menu_settings ;;
       9) menu_uninstall ;;

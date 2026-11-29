@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 [[ ${FAKE_TCP_PROBE_FAIL:-0} == 1 ]] && exit 1
+case ",${FAKE_TCP_PROBE_FAIL_PORTS:-}," in *",${2:-},"*) exit 1 ;; esac
 exit 0
