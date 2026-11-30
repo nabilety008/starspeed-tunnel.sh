@@ -6,6 +6,8 @@
 - Avoid the unbound `pairkey` cleanup error and treat a successful TCP connect as reachability, not proof of VLESS authentication.
 - Scope Iran-side lane-key cleanup to the selected tunnel and support foreign-side full uninstall.
 - Report transport readiness separately from real VLESS client success.
+- Preserve the selected SSH control port when regenerating setup codes in a new process.
+- Retry public WebSocket checks while HAProxy backends become healthy after lane startup.
 
 ## 1.2.2 — 2026-11-30
 
