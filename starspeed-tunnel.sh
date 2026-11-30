@@ -1678,6 +1678,15 @@ raise SystemExit(0 if len(status) >= 2 and status[1] == b"101" else 1)
 PY
 }
 
+wait_for_public_websocket() {
+  local host=$1 port=$2 path=$3 attempt
+  for (( attempt=1; attempt<=READY_ATTEMPTS; attempt++ )); do
+    verify_public_websocket "$host" "$port" "$path" && return 0
+    (( attempt == READY_ATTEMPTS )) || sleep 2
+  done
+  return 1
+}
+
 # Does a TCP listener exist on the given local port?
 local_listening() {
   local p=$1
@@ -1934,7 +1943,7 @@ menu_setup_foreign() {
   ok "end-to-end public TCP forwarding verified"
   local ws_path=''
   if ws_path=$(detect_local_ws_path "$inbound"); then
-    if ! verify_public_websocket "$ip" "$SC_FRONTEND" "$ws_path"; then
+    if ! wait_for_public_websocket "$ip" "$SC_FRONTEND" "$ws_path"; then
       err "WebSocket upgrade through the public frontend failed for path $ws_path"
       return 1
     fi

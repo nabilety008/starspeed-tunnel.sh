@@ -7,6 +7,10 @@ sandbox_new provisioning
 src=$SANDBOX/live.cfg
 printf 'known-good\n' >"$src"
 
+t_start "WebSocket readiness waits for HAProxy backend health"
+tries=$(bash -c 'source "$1" --help >/dev/null; READY_ATTEMPTS=3; n=0; verify_public_websocket(){ n=$((n+1)); ((n >= 3)); }; sleep(){ :; }; wait_for_public_websocket 127.0.0.1 8586 /; printf "%s" "$n"' _ "$SCRIPT")
+assert_eq "$tries" 3 "transient WebSocket startup failures are retried"
+
 t_start "backup_file recreates a missing backup directory"
 rm -rf -- "$BACKUP"
 out=$(bash -c 'source "$1" --help >/dev/null; backup_file "$2"' _ "$SCRIPT" "$src" 2>&1)
