@@ -67,11 +67,12 @@ that ID owns its state, pinned host key, lane key and four systemd units.
 
 ## Configuration guide
 
-1. On a new Iran server run `sudo /usr/local/sbin/starspeed-tunnel --iran-menu`
-   and select `1) Setup Iran Server`. Enter the public tunnel port and the
+1. On a new Iran server run the normal installer/command, choose
+   `1) Iran server`, then `1) Setup Iran Server`. Enter the public tunnel port and the
    existing foreign Xray inbound port, then copy the generated setup code.
    Internal lane ports are allocated automatically and are never user inputs.
-2. On the fixed foreign server select `1) Create New Tunnel` and enter only the
+2. On the fixed foreign server choose `2) Foreign server` on first run, then
+   `1) Create New Tunnel` and enter only the
    Iran IP/hostname and the one-time setup code. The code expires after ten
    minutes and is bound to the Iran slot, ports and SSH identity. Local IDs
    are allocated separately, so a later Iran server can reuse Iran slot 1.
@@ -100,8 +101,11 @@ not the foreign Xray inbound port; this tool does not edit 3x-ui subscriptions.
 | `6` | Cleanup Orphaned Services |
 | `7` | Exit |
 
-Existing Iran installations retain their legacy setup menu. On a fresh Iran
-server, use `--iran-menu`. If SSH 22 is unreachable from abroad and 443 is
+The installer runs the same script on both sides. A fresh host asks for its
+Iran/Foreign role before showing a role-specific menu; choosing a role alone
+does not change configuration. Existing role state still selects its menu.
+`--iran-menu` remains available for an Iran host needing the legacy menu.
+If SSH 22 is unreachable from abroad and 443 is
 free, run the Iran setup with `SST_IRAN_SSH_PORT=443` and transfer the **new**
 setup code. This creates a key-only control listener with a dedicated
 authorized-keys file and an `ExecStartPre` for `/run/sshd`; `ssh.socket` and

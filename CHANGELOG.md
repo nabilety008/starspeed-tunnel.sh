@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1 — 2026-11-30
+
+- Fixed fresh-host role detection: choose Iran or Foreign before a tunnel setup menu appears.
+- Prevented an Iran setup menu from launching foreign tunnel creation or overwriting existing foreign tunnel state.
+- Kept recorded roles and active tunnels unchanged on update.
+
 ## 1.2.0 — 2026-11-29
 
 - Added a foreign-server management menu with independent local tunnel IDs.

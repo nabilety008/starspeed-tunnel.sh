@@ -17,7 +17,7 @@
 set -Eeuo pipefail
 
 APP=starspeed-tunnel
-VERSION=1.2.0
+VERSION=1.2.1
 
 # ---------------------------------------------------------------------------
 # Paths and tools. Every path and external tool can be overridden through the
@@ -1165,6 +1165,10 @@ EOF
 }
 
 menu_setup_iran() {
+  if [[ $(get_role) == foreign ]] && (( $(foreign_count) > 0 )); then
+    err "foreign tunnels already exist on this host; Iran setup would overwrite their state"
+    return 1
+  fi
   step "$(t iran.title)"
   info "$(t iran.intro)"
   hr
@@ -2715,6 +2719,26 @@ menu_settings() {
   esac
 }
 
+select_server_role() {
+  local choice
+  while :; do
+    hr
+    printf 'Select this server role (no configuration is changed):\n'
+    printf '  1) Iran server — public frontend, HAProxy and setup code\n'
+    printf '  2) Foreign server — Xray destination and reverse-SSH lanes\n'
+    printf '  3) Exit\n'
+    hr
+    prompt_read choice "Select"
+    prompt_exhausted "Select server role"
+    case $choice in
+      1) SST_SESSION_ROLE=iran; return 0 ;;
+      2) SST_SESSION_ROLE=foreign; return 0 ;;
+      3|0|"") return 1 ;;
+      *) warn "select Iran or Foreign" ;;
+    esac
+  done
+}
+
 foreign_main_menu() {
   local choice
   while :; do
@@ -2753,7 +2777,7 @@ main() {
       lane_health_handler "${2:-}"
       return $?
       ;;
-    --iran-menu) SST_LEGACY_MENU=1 ;;
+    --iran-menu) SST_LEGACY_MENU=1; SST_SESSION_ROLE=iran ;;
     --lang)
       case ${2:-} in
         en) printf '%s\n' en >"${SST_BASE:-/etc/$APP}/lang" 2>/dev/null \
@@ -2790,9 +2814,13 @@ main() {
       ;;
   esac
 
-  if [[ ${SST_LEGACY_MENU:-0} != 1 && $(get_role) != iran ]]; then
-    foreign_main_menu
-    return $?
+  local role; role=$(get_role)
+  if [[ ${SST_LEGACY_MENU:-0} != 1 ]]; then
+    if [[ $role != iran && ( $role != foreign || $(foreign_count) == 0 ) ]]; then
+      select_server_role || return 0
+      role=$SST_SESSION_ROLE
+    fi
+    if [[ $role == foreign ]]; then foreign_main_menu; return $?; fi
   fi
 
   local choice
@@ -2803,8 +2831,12 @@ main() {
     hr
     printf '  1) %s\n' "$(t menu.1)"
     printf '      %s\n' "$(t hint.1)"
-    printf '  2) %s\n' "$(t menu.2)"
-    printf '      %s\n' "$(t hint.2)"
+    if [[ ${SST_SESSION_ROLE:-$role} == iran ]]; then
+      printf '  2) Foreign tunnel setup (run on the foreign server)\n'
+    else
+      printf '  2) %s\n' "$(t menu.2)"
+      printf '      %s\n' "$(t hint.2)"
+    fi
     printf '  3) %s\n' "$(t menu.3)"
     printf '      %s\n' "$(t hint.3)"
     printf '  4) %s\n' "$(t menu.4)"
@@ -2825,7 +2857,11 @@ main() {
 
     case $choice in
       1) menu_setup_iran ;;
-      2) menu_create_tunnel ;;
+      2) if [[ ${SST_SESSION_ROLE:-$role} == iran ]]; then
+           warn "Foreign tunnel creation runs on the foreign server, not on Iran"
+         else
+           menu_create_tunnel
+         fi ;;
       3) menu_authorize_key ;;
       4) menu_status ;;
       5) menu_repair ;;

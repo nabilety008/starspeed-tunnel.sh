@@ -3,9 +3,23 @@ set -uo pipefail
 # shellcheck source=tests/lib.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
+t_start "fresh installation selects a role before setup"
+sandbox_new role_choice
+unset SST_LEGACY_MENU
+out=$(run_menu '3')
+assert_contains "$out" 'Select this server role' "fresh host shows Iran/Foreign choice"
+assert_no_file "$STATE/role" "leaving role selection changes no state"
+out=$(run_menu $'1\n2')
+assert_contains "$out" 'Foreign tunnel creation runs on the foreign server' "Iran menu rejects foreign setup"
+assert_no_file "$STATE/role" "role is not persisted before setup"
+out=$(run_menu $'2\n7')
+assert_contains "$out" 'foreign-server management' "foreign choice opens the correct menu"
+
 # Both setup codes use Iran slot 1; the foreign must allocate independent IDs.
 sandbox_new iran_a
-run_menu "$(iran_answers 1 8585 45438)" >/dev/null
+unset SST_LEGACY_MENU
+run_menu "$(printf '1\n%s' "$(iran_answers 1 8585 45438)")" >/dev/null
+assert_eq "$(cat "$STATE/role")" iran "Iran setup persists Iran role"
 code_a=$(run_sst --setup-code 1 | tr -d '\r\n')
 sandbox_new iran_b
 run_menu "$(iran_answers 1 8586 45438)" >/dev/null
@@ -15,12 +29,19 @@ sandbox_new foreign
 unset SST_LEGACY_MENU
 listen_on 45438
 t_start "foreign menu creates two distinct tunnels from Iran slot 1"
-run_menu "$(printf '1\n198.51.100.10\n%s\n' "$code_a")" >/dev/null
+run_menu "$(printf '2\n1\n198.51.100.10\n%s\n' "$code_a")" >/dev/null
+assert_eq "$(cat "$STATE/role")" foreign "foreign setup persists Foreign role"
 run_menu "$(printf '1\n198.51.100.11\n%s\n' "$code_b")" >/dev/null
 assert_file "$STATE/foreign-1.env" "first tunnel has state #1"
 assert_file "$STATE/foreign-2.env" "second tunnel has state #2"
 assert_contains "$(cat "$STATE/foreign-2.env")" 'REMOTE_ID=1' "local ID is separate from Iran slot"
 assert_file "$SD/starspeed-tunnel-f2-lane4.service" "second tunnel has independent units"
+
+t_start "legacy Iran menu cannot overwrite an active foreign tunnel"
+before=$(cat "$STATE/foreign-1.env")
+out=$(run_menu '1' --iran-menu)
+assert_contains "$out" 'would overwrite their state' "Iran setup is refused on an active foreign host"
+assert_eq "$(cat "$STATE/foreign-1.env")" "$before" "existing foreign state is unchanged"
 
 t_start "same Iran endpoint cannot reuse another tunnel's reverse lane ports"
 conflict_output=$(run_menu "$(printf '1\n198.51.100.10\n%s\n' "$code_b")" 2>&1)
@@ -87,19 +108,19 @@ sandbox_new failed_create
 unset SST_LEGACY_MENU
 listen_on 45438
 t_start "failed pairing cleans new local state, key and units"
-FAKE_SSH_FAIL=1 run_menu "$(printf '1\n198.51.100.10\n%s\n' "$code_a")" >/dev/null
+FAKE_SSH_FAIL=1 run_menu "$(printf '2\n1\n198.51.100.10\n%s\n' "$code_a")" >/dev/null
 assert_no_file "$STATE/foreign-1.env" "failed setup state removed"
 assert_no_file "$SSH_DIR/starspeed-tunnel_f1" "failed setup private key removed"
 assert_no_file "$SD/starspeed-tunnel-f1-lane1.service" "failed setup unit removed"
 
 t_start "partial lane startup failure also rolls back all local resources"
-FAKE_SYSTEMD_FAIL_ON_START=starspeed-tunnel-f1-lane2.service run_menu "$(printf '1\n198.51.100.10\n%s\n' "$code_a")" >/dev/null
+FAKE_SYSTEMD_FAIL_ON_START=starspeed-tunnel-f1-lane2.service run_menu "$(printf '2\n1\n198.51.100.10\n%s\n' "$code_a")" >/dev/null
 assert_no_file "$STATE/foreign-1.env" "partial startup state removed"
 assert_no_file "$SD/starspeed-tunnel-f1-lane1.service" "started sibling lane unit removed"
 assert_no_file "$SSH_DIR/starspeed-tunnel_f1" "partial startup private key removed"
 
 t_start "blocked SSH 22 reports safe 443 alternative without writing state"
-out=$(FAKE_TCP_PROBE_FAIL_PORTS=22 run_menu "$(printf '1\n198.51.100.10\n%s\n' "$code_a")")
+out=$(FAKE_TCP_PROBE_FAIL_PORTS=22 run_menu "$(printf '2\n1\n198.51.100.10\n%s\n' "$code_a")")
 assert_contains "$out" "port 443 is reachable" "443 advice is explicit"
 assert_no_file "$STATE/foreign-1.env" "unreachable control port creates no state"
 
