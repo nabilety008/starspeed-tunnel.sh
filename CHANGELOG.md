@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.3 — 2026-11-30
+
+- Reuse an existing SSH control listener on 443 or create an isolated key-only listener when available; SSH 22 and `ssh.socket` stay untouched.
+- Avoid the unbound `pairkey` cleanup error and treat a successful TCP connect as reachability, not proof of VLESS authentication.
+- Scope Iran-side lane-key cleanup to the selected tunnel and support foreign-side full uninstall.
+- Report transport readiness separately from real VLESS client success.
+
 ## 1.2.2 — 2026-11-30
 
 - Iran setup now asks only for foreign count and one public frontend port per foreign; the foreign selects its local Xray inbound port.

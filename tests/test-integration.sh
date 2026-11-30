@@ -130,7 +130,7 @@ listen_on "45438"
 # The v3 setup code leaves the Xray destination to the foreign server.
 out=$(run_menu "$(printf '2\n198.51.100.10\n%s\n45438\n' "$CODE1")")
 unit=$(cat "$UNIT1")
-assert_contains "$out" "Tunnel Ready" "automatic provisioning reports ready only after checks pass"
+assert_contains "$out" "Transport Ready" "provisioning reports transport health without claiming VLESS authentication"
 assert_contains "$(cat "$FAKE_SSH_LOG")" "enroll" "foreign setup automatically enrolls its lane key"
 assert_contains "$(cat "$FAKE_SSH_LOG")" "StrictHostKeyChecking=yes" "pairing keeps strict host-key checking"
 assert_contains "$(cat "$FAKE_SSH_LOG")" "health" "restricted pairing performs Iran-side health verification"

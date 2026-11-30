@@ -71,6 +71,7 @@ else
 fi
 assert_contains "$(cat "$SSH_DIR/authorized_keys")" 'permitlisten="127.0.0.1:46101"' "lane key is limited to its allocated reverse port"
 assert_contains "$(cat "$SSH_DIR/authorized_keys")" 'command="' "new lane key is forced to a read-only health command"
+assert_contains "$(cat "$SSH_DIR/authorized_keys")" 'starspeed-tunnel-iran-slot-1' "new authorization is tagged for scoped Iran deletion"
 if SSH_ORIGINAL_COMMAND="enroll $pair_hash $pub64" bash -c 'source "$1" --help >/dev/null; pair_enroll_handler "$2"' _ "$SCRIPT" "$pair_id" >/dev/null 2>&1; then
   t_ok "same-key retry is idempotent"
 else
@@ -187,6 +188,12 @@ else
   t_ok "wrong WebSocket path is rejected"
 fi
 wait "$wspid"
+
+t_start "Iran cleanup removes only the selected slot's SSH authorization"
+printf 'ssh-ed25519 AAAATEST unrelated-key\n' >>"$SSH_DIR/authorized_keys"
+bash -c 'source "$1" --help >/dev/null; remove_iran_slot_authorizations 1' _ "$SCRIPT" >/dev/null
+assert_not_contains "$(cat "$SSH_DIR/authorized_keys")" 'starspeed-tunnel-iran-slot-1' "slot 1 lane key removed"
+assert_contains "$(cat "$SSH_DIR/authorized_keys")" 'unrelated-key' "unrelated SSH key preserved"
 
 sandbox_destroy
 summary

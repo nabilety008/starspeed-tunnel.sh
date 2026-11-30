@@ -8,7 +8,7 @@ sandbox_new role_choice
 unset SST_LEGACY_MENU
 out=$(run_menu '3')
 assert_contains "$out" 'select this server role' "fresh host shows Iran/Foreign choice"
-assert_contains "$out" 'StarSpeed Tunnel v1.2.2' "menu shows the script version"
+assert_contains "$out" 'StarSpeed Tunnel v1.2.3' "menu shows the script version"
 assert_not_contains "$out" 'Ubuntu 24.04' "menu does not label the OS version as the script version"
 assert_no_file "$STATE/role" "leaving role selection changes no state"
 out=$(run_menu $'1\n2')
@@ -106,11 +106,20 @@ t_start "repair reports remote transport failure instead of claiming success"
 out=$(FAKE_SSH_HEALTH_FAIL=1 run_menu $'5\n1\nn')
 assert_contains "$out" "still unhealthy" "foreign repair surfaces remote failure"
 
+t_start "foreign uninstall removes all local tunnels without touching Xray"
+run_menu $'8\ny' >/dev/null
+assert_no_file "$STATE/foreign-1.env" "first foreign tunnel removed"
+assert_no_file "$STATE/foreign-2.env" "second foreign tunnel removed"
+assert_no_file "$SD/starspeed-tunnel-f1-lane1.service" "first lane unit removed"
+assert_no_file "$SSH_DIR/starspeed-tunnel_f2" "second dedicated key removed"
+assert_file "$SCRIPT" "project entrypoint is preserved in the test sandbox"
+
 sandbox_new failed_create
 unset SST_LEGACY_MENU
 listen_on 45438
 t_start "failed pairing cleans new local state, key and units"
-FAKE_SSH_FAIL=1 run_menu "$(printf '2\n1\n198.51.100.10\n%s\n45438\n' "$code_a")" >/dev/null
+out=$(FAKE_SSH_FAIL=1 run_menu "$(printf '2\n1\n198.51.100.10\n%s\n45438\n' "$code_a")")
+assert_not_contains "$out" "unbound variable" "failed pairing never trips an unbound pairkey trap"
 assert_no_file "$STATE/foreign-1.env" "failed setup state removed"
 assert_no_file "$SSH_DIR/starspeed-tunnel_f1" "failed setup private key removed"
 assert_no_file "$SD/starspeed-tunnel-f1-lane1.service" "failed setup unit removed"
@@ -130,6 +139,9 @@ sandbox_new iran_443
 printf '#!/bin/sh\nexit 0\n' >"$SANDBOX/sshd"
 chmod +x "$SANDBOX/sshd"
 t_start "dedicated SSH 443 unit preserves ssh.socket and creates /run/sshd"
+unset SST_IRAN_SSH_PORT
+picked=$(PATH="$SANDBOX:$PATH" bash -c 'source "$1" --help >/dev/null; select_iran_ssh_control_port; printf "%s" "$IRAN_SSH_PORT"' _ "$SCRIPT")
+assert_eq "$picked" "443" "fresh Iran automatically selects an isolated SSH control port"
 PATH="$SANDBOX:$PATH" SST_IRAN_SSH_PORT=443 bash -c 'source "$1" --help >/dev/null; ensure_iran_ssh_control' _ "$SCRIPT" >/dev/null
 assert_file "$SD/starspeed-tunnel-sshd-443.service" "dedicated SSH unit created"
 assert_contains "$(cat "$SD/starspeed-tunnel-sshd-443.service")" 'ExecStartPre=/usr/bin/install -d -m 0755 /run/sshd' "runtime directory recreated before every start"

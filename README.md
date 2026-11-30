@@ -87,6 +87,8 @@ that ID owns its state, pinned host key, lane key and four systemd units.
 SSH control and four lane ports are managed automatically. Occupied public
 ports are re-prompted. Existing v2 setup codes with an embedded Xray port
 remain accepted; new v3 codes leave that choice to the foreign server.
+New Iran setups prefer an available SSH control listener on 443 (or create a
+separate key-only one); SSH 22 and `ssh.socket` are not reconfigured.
 The Xray inbound must already exist and be listening. The setup code contains
 a short-lived pairing credential: keep it private and obtain a fresh code if
 it expires. The panel subscription must point to the **Iran public frontend**,
@@ -103,16 +105,17 @@ not the foreign Xray inbound port; this tool does not edit 3x-ui subscriptions.
 | `5` | Repair Tunnel |
 | `6` | Cleanup Orphaned Services |
 | `7` | Exit |
+| `8` | Uninstall StarSpeed Tunnel on this foreign host |
 
 The installer runs the same script on both sides. A fresh host asks for its
 Iran/Foreign role before showing a role-specific menu; choosing a role alone
 does not change configuration. Existing role state still selects its menu.
 `--iran-menu` remains available for an Iran host needing the legacy menu.
-If SSH 22 is unreachable from abroad and 443 is
-free, run the Iran setup with `SST_IRAN_SSH_PORT=443` and transfer the **new**
-setup code. This creates a key-only control listener with a dedicated
-authorized-keys file and an `ExecStartPre` for `/run/sshd`; `ssh.socket` and
-SSH 22 are not changed. Open control 443 in any external firewall manually.
+If SSH 22 is unreachable from abroad, the new setup code automatically uses
+443 when SSH control is available there. `SST_IRAN_SSH_PORT=443` remains an
+explicit override. A newly created listener uses a dedicated authorized-keys
+file and an `ExecStartPre` for `/run/sshd`; `ssh.socket` and SSH 22 are not
+changed. An external provider firewall may still need to allow control 443.
 
 Useful options:
 

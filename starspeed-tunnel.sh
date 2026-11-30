@@ -17,7 +17,7 @@
 set -Eeuo pipefail
 
 APP=starspeed-tunnel
-VERSION=1.2.2
+VERSION=1.2.3
 
 # ---------------------------------------------------------------------------
 # Paths and tools. Every path and external tool can be overridden through the
@@ -701,7 +701,7 @@ b64enc() { openssl base64 -A 2>/dev/null || base64 -w0; }
 b64dec() { openssl base64 -d -A 2>/dev/null || base64 -d; }
 
 pair_auth_file_for_port() {
-  if [[ ${1:-22} == 443 ]]; then printf '%s\n' "$CONTROL_AUTH"
+  if [[ ${1:-22} == 443 && -f $SST_SD/$APP-sshd-443.service ]]; then printf '%s\n' "$CONTROL_AUTH"
   else printf '%s\n' "$SST_SSH_DIR/authorized_keys"; fi
 }
 
@@ -1131,12 +1131,33 @@ check_frontend_port() {
   return 0
 }
 
+local_ssh_on_443() {
+  timeout 4 bash -c 'exec 3<>/dev/tcp/127.0.0.1/443; IFS= read -r -t 2 banner <&3; [[ $banner == SSH-2.0-* ]]' 2>/dev/null
+}
+
+select_iran_ssh_control_port() {
+  [[ -n ${SST_IRAN_SSH_PORT+x} ]] && return 0
+  if ! port_in_use 443 || local_ssh_on_443; then
+    IRAN_SSH_PORT=443
+  else
+    IRAN_SSH_PORT=22
+  fi
+}
+
 ensure_iran_ssh_control() {
   valid_port "$IRAN_SSH_PORT" || { err "invalid Iran SSH control port"; return 1; }
   [[ $IRAN_SSH_PORT != 443 ]] && return 0
   local unit="$SST_SD/$APP-sshd-443.service" tmp
+  if [[ -f $unit && $(systemctl_is_active "$APP-sshd-443.service") == active ]] && local_ssh_on_443; then
+    info "reusing the existing StarSpeed SSH control listener on 443"
+    return 0
+  fi
   if port_in_use 443 && [[ ! -f $unit ]]; then
-    err "port 443 is occupied; preserving its existing service"
+    if local_ssh_on_443; then
+      info "using the existing SSH listener on 443; SSH 22 configuration is unchanged"
+      return 0
+    fi
+    err "port 443 is occupied by a non-SSH service; preserving it"
     return 1
   fi
   command -v sshd >/dev/null 2>&1 || { err "openssh-server is required for SSH control on 443"; return 1; }
@@ -1176,6 +1197,7 @@ menu_setup_iran() {
   hr
   require_cmd awk sed grep
   ensure_pkgs
+  select_iran_ssh_control_port
   ensure_iran_ssh_control || return 1
 
   info "The frontend port is the public port clients on Iran connect to."
@@ -1419,6 +1441,7 @@ pair_enroll_handler() (
   valid_index "$remote_id" || die "invalid paired Iran slot"
   opts="command=\"$PAIR_HANDLER --lane-health $remote_id\",restrict,port-forwarding"
   for j in 1 2 3 4; do opts+=",permitlisten=\"127.0.0.1:$(awk -F= -v k="LANE$j" '$1==k{print $2}' "$meta")\""; done
+  pub="$(awk '{print $1" "$2}' "$tmp") $APP-iran-slot-$remote_id"
   awk -v b="$blob" '{for(i=1;i<=NF;i++) if($i==b) found=1} END{exit !found}' "$auth" || printf '%s %s\n' "$opts" "$pub" >>"$auth"
   printf '%s\n' "$keyhash" >"$used"; chmod 600 "$used" "$auth"
   info "PAIRING_OK"
@@ -1635,7 +1658,7 @@ PY
 
 verify_public_websocket() {
   local host=$1 port=$2 path=$3
-  command -v python3 >/dev/null 2>&1 || { warn "python3 unavailable; WebSocket probe skipped"; return 0; }
+  command -v python3 >/dev/null 2>&1 || { err "python3 is required to verify WebSocket transport"; return 1; }
   python3 - "$host" "$port" "$path" <<'PY'
 import base64,os,socket,sys
 host,port,path=sys.argv[1],int(sys.argv[2]),sys.argv[3]
@@ -1681,12 +1704,7 @@ tcp_forward_healthy() {
     python3 - "$host" "$port" <<'PY' >/dev/null 2>&1
 import socket,sys
 s=socket.create_connection((sys.argv[1],int(sys.argv[2])),2)
-s.settimeout(.35)
-try:
-    data=s.recv(1, socket.MSG_PEEK)
-    raise SystemExit(1 if data == b"" else 0)
-except socket.timeout:
-    raise SystemExit(0)
+s.close()
 PY
   else
     timeout 2 bash -c "</dev/tcp/$host/$port" >/dev/null 2>&1
@@ -1794,7 +1812,7 @@ menu_setup_foreign() {
   require_cmd awk sed grep
   ensure_pkgs
 
-  local ip idx inbound code sshport lanes pairkey
+  local ip idx inbound code sshport lanes pairkey=''
   local -a lane_arr=()
 
   ask_host ip "$(t foreign.ip_prompt)"
@@ -1885,7 +1903,7 @@ menu_setup_foreign() {
     return 1
   fi
   pairkey=$(mktemp "${TMPDIR:-/tmp}/$APP.pair.XXXXXX")
-  trap 'rm -f -- "$pairkey"' RETURN
+  trap '[[ -z ${pairkey:-} ]] || rm -f -- "$pairkey"' RETURN
   printf '%s' "$SC_PAIR_KEY_B64" | base64 -d >"$pairkey" 2>/dev/null || { err "invalid pairing credential"; return 1; }
   chmod 600 "$pairkey"
   if ! pairing_ssh enroll "$ip" "$sshport" "$pairkey" "$(ssh_key_path "$idx").pub" | grep -q PAIRING_OK; then
@@ -1939,7 +1957,7 @@ menu_setup_foreign() {
   done
   hr
   if (( up == 4 )); then
-    ok "Tunnel Ready: 4/4 lane services and reverse listeners verified"
+    ok "Transport Ready: 4/4 lanes and reverse listeners verified (VLESS authentication not tested)"
   else
     err "Tunnel is not ready: only $up/4 lane services are active"
     return 1
@@ -2379,9 +2397,33 @@ menu_repair() {
 # ---------------------------------------------------------------------------
 # Remove / uninstall
 # ---------------------------------------------------------------------------
+remove_iran_slot_authorizations() {
+  local idx=$1 auth meta id port
+  valid_index "$idx" || return 1
+  for auth in "$SST_SSH_DIR/authorized_keys" "$CONTROL_AUTH"; do
+    [[ -f $auth ]] || continue
+    if grep -q " $APP-iran-slot-$idx\$" "$auth"; then
+      backup_file "$auth" >/dev/null || return 1
+      sed -i "/ $APP-iran-slot-$idx\$/d" "$auth" || return 1
+    fi
+  done
+  for meta in "$PAIR_DIR"/*.env; do
+    [[ -f $meta ]] || continue
+    [[ $(awk -F= '$1=="FOREIGN"{print $2}' "$meta") == "$idx" ]] || continue
+    id=${meta##*/}; id=${id%.env}
+    port=$(awk -F= '$1=="SSH_PORT"{print $2}' "$meta")
+    auth=$(pair_auth_file_for_port "${port:-22}")
+    if [[ -f $auth ]]; then
+      backup_file "$auth" >/dev/null || return 1
+      sed -i "/starspeed-pair-$id\$/d" "$auth" || return 1
+    fi
+    rm -f -- "$PAIR_DIR/$id" "$PAIR_DIR/$id.pub" "$meta" "$PAIR_DIR/$id.used"
+  done
+}
+
 menu_remove_foreign() {
   step "Remove a foreign tunnel (Xray and 3x-ui are never touched)"
-  local idx j svc unit removed=0
+  local idx j svc unit removed=0 state_backup='' fragment_backup=''
 
   ask_index idx "Which foreign number should be removed?" 1
 
@@ -2415,7 +2457,9 @@ menu_remove_foreign() {
   done
   "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
 
-  # Drop state and fragment.
+  [[ ! -f $(state_file "$idx") ]] || state_backup=$(backup_file "$(state_file "$idx")") || return 1
+  [[ ! -f $(fragment_file "$idx") ]] || fragment_backup=$(backup_file "$(fragment_file "$idx")") || return 1
+  # Drop only this slot's state and fragment.
   rm -f -- "$(state_file "$idx")" "$(fragment_file "$idx")"
 
   local role; role=$(get_role)
@@ -2423,9 +2467,15 @@ menu_remove_foreign() {
     if rebuild_haproxy; then
       ok "HAProxy reconfigured; other foreigns are untouched"
     else
+      [[ -z $state_backup ]] || cp -a -- "$state_backup" "$(state_file "$idx")"
+      [[ -z $fragment_backup ]] || cp -a -- "$fragment_backup" "$(fragment_file "$idx")"
       err "HAProxy reconfiguration failed; the previous config is still active"
       return 1
     fi
+  fi
+
+  if [[ $role == iran ]]; then
+    remove_iran_slot_authorizations "$idx" || { err "Iran slot authorization cleanup failed"; return 1; }
   fi
 
   (( removed )) && ok "foreign #$idx removed" || ok "foreign #$idx state cleared (nothing was running)"
@@ -2561,6 +2611,28 @@ haproxy_active_command_available() { command -v "$HAPROXY" >/dev/null 2>&1; }
 
 menu_uninstall() {
   step "Uninstall $APP"
+  if [[ $(get_role) == foreign ]]; then
+    warn "This removes all StarSpeed foreign tunnels on this host, not Xray or 3x-ui."
+    confirm "Uninstall every StarSpeed tunnel on this foreign host?" || return 0
+    local tunnel_id
+    for tunnel_id in $({ configured_foreigns; orphan_tunnel_ids; } | sort -n -u); do
+      delete_tunnel_local "$tunnel_id" || return 1
+    done
+    rm -f -- "$(role_file)" "$SST_BASE/lang" "$LOGFILE"
+    if confirm "Also remove StarSpeed backups?"; then
+      if [[ $SST_BACKUP == "$SST_BASE/backups" && $SST_BASE != / ]]; then
+        rm -rf -- "$SST_BACKUP"
+      else
+        warn "non-default backup path retained for safety: $SST_BACKUP"
+      fi
+    fi
+    rmdir "$SST_STATE" "$SST_HAPROXY_DIR" "$SST_BASE" 2>/dev/null || true
+    if [[ $0 == /usr/local/sbin/$APP && $PAIR_HANDLER == "$0" ]]; then
+      rm -f -- "$0" || return 1
+    fi
+    ok "foreign StarSpeed tunnel services, state and dedicated keys removed; Xray is unchanged"
+    return 0
+  fi
   info "This removes, on this host only:"
   info "  * reverse SSH systemd units (lanes) and their backups"
   info "  * saved state and generated HAProxy fragments"
@@ -2577,6 +2649,11 @@ menu_uninstall() {
 
   local role; role=$(get_role)
   local idx j unit removed=0
+
+  for idx in 1 2; do
+    [[ ! -f $(state_file "$idx") ]] || backup_file "$(state_file "$idx")" >/dev/null || return 1
+    [[ ! -f $(fragment_file "$idx") ]] || backup_file "$(fragment_file "$idx")" >/dev/null || return 1
+  done
 
   for idx in 1 2; do
     for j in 1 2 3 4; do
@@ -2612,6 +2689,12 @@ menu_uninstall() {
   fi
 
   rm -f -- "$SST_HAPROXY_DIR"/foreign-*.cfg
+  for idx in 1 2; do remove_iran_slot_authorizations "$idx" || return 1; done
+  if [[ -f $SST_SD/$APP-sshd-443.service ]]; then
+    "$SYSTEMCTL" disable --now "$APP-sshd-443.service" >/dev/null 2>&1 || return 1
+    rm -f -- "$SST_SD/$APP-sshd-443.service" "$CONTROL_AUTH"
+    "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || return 1
+  fi
   rm -f -- "$SST_STATE"/foreign-*.env "$SST_STATE"/role
 
   if confirm "Also remove saved backups and logs in $SST_BASE?"; then
@@ -2633,6 +2716,9 @@ menu_uninstall() {
   fi
 
   rmdir "$SST_STATE" "$SST_HAPROXY_DIR" "$SST_BASE" 2>/dev/null || true
+  if [[ $0 == /usr/local/sbin/$APP && $PAIR_HANDLER == "$0" ]]; then
+    rm -f -- "$0" || return 1
+  fi
   ok "$APP uninstalled from this host (role was: $role)"
   return 0
 }
@@ -2752,7 +2838,7 @@ foreign_main_menu() {
     hr
     printf '%sStarSpeed Tunnel v%s — foreign-server management%s\n' "$C_BOLD" "$VERSION" "$C_RESET"
     printf '  1) Create New Tunnel\n  2) List All Tunnels\n  3) Delete Tunnel Completely\n'
-    printf '  4) Tunnel Status\n  5) Repair Tunnel\n  6) Cleanup Orphaned Services\n  7) Exit\n'
+    printf '  4) Tunnel Status\n  5) Repair Tunnel\n  6) Cleanup Orphaned Services\n  7) Exit\n  8) Uninstall StarSpeed Tunnel\n'
     hr
     prompt_read choice "Select"
     case $choice in
@@ -2763,6 +2849,7 @@ foreign_main_menu() {
       5) menu_repair_one || true ;;
       6) menu_cleanup_orphans ;;
       7|0|"") return 0 ;;
+      8) menu_uninstall; return $? ;;
       *) warn "invalid menu choice" ;;
     esac
     if [[ -t 0 ]]; then read -r -p "Press Enter to continue..." _ || true; fi
