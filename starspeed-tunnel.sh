@@ -765,6 +765,7 @@ create_pairing() {
 # credential; treat it like a one-time password and do not log or reuse it.
 emit_setup_code() {
   local idx=$1 ip=${2:-} f payload code_version=$SETUP_CODE_VERSION
+  select_iran_ssh_control_port
   f=$(state_file "$idx")
   [[ -f $f ]] || return 1
   [[ $(state_inbound "$idx") == 0 ]] || code_version=2

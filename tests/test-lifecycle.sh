@@ -152,6 +152,8 @@ t_start "443 pairing keys are not added to ordinary SSH 22 authorization"
 PATH="$SANDBOX:$PATH" SST_IRAN_SSH_PORT=443 bash -c 'source "$1" --help >/dev/null; write_state 1 8585 45438 46101 46102 46103 46104; set_role iran; emit_setup_code 1 >/dev/null' _ "$SCRIPT"
 assert_file "$BASE/ssh-control-authorized_keys" "dedicated 443 authorized-keys file exists"
 assert_no_file "$SSH_DIR/authorized_keys" "ordinary SSH 22 keys are untouched"
+code=$(PATH="$SANDBOX:$PATH" bash -c 'source "$1" --help >/dev/null; emit_setup_code 1' _ "$SCRIPT")
+assert_contains "$(printf '%s' "$code" | base64 -d)" 'IRAN_SSH_PORT=443' "fresh setup code retains automatically selected SSH 443"
 
 t_start "forced lane-health command checks actual listeners"
 if PATH="$SANDBOX:$PATH" bash -c 'source "$1" --help >/dev/null; lane_health_handler 1' _ "$SCRIPT" >/dev/null 2>&1; then
