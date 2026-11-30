@@ -17,7 +17,7 @@
 set -Eeuo pipefail
 
 APP=starspeed-tunnel
-VERSION=1.2.1
+VERSION=1.2.2
 
 # ---------------------------------------------------------------------------
 # Paths and tools. Every path and external tool can be overridden through the
@@ -59,7 +59,7 @@ IRAN_SSH_PORT=${SST_IRAN_SSH_PORT:-22}
 SC_LOCAL_ID=''
 NEW_TUNNEL_ID=''
 
-SETUP_CODE_VERSION=2
+SETUP_CODE_VERSION=3
 HAPROXY_BEGIN='# >>> starspeed-tunnel managed includes >>>'
 HAPROXY_END='# <<< starspeed-tunnel managed includes <<<'
 
@@ -764,13 +764,14 @@ create_pairing() {
 # A single base64 blob survives copy/paste. It contains a time-limited pairing
 # credential; treat it like a one-time password and do not log or reuse it.
 emit_setup_code() {
-  local idx=$1 ip=${2:-} f payload
+  local idx=$1 ip=${2:-} f payload code_version=$SETUP_CODE_VERSION
   f=$(state_file "$idx")
   [[ -f $f ]] || return 1
+  [[ $(state_inbound "$idx") == 0 ]] || code_version=2
   create_pairing "$idx" || return 1
   payload=$(awk -F= '/^(FOREIGN|FRONTEND|INBOUND|LANE[1-4])=/{printf "%s%s=%s", (n++?"\n":""), $1, $2}' "$f")
   {
-    printf 'STARPEED-TUNNEL-SETUP v%s\n' "$SETUP_CODE_VERSION"
+    printf 'STARPEED-TUNNEL-SETUP v%s\n' "$code_version"
     printf '%s\n' "$payload"
     if [[ -n $ip ]]; then printf 'IRAN_IP=%s\n' "$ip"; fi
     printf 'IRAN_SSH_PORT=%s\n' "$IRAN_SSH_PORT"
@@ -785,7 +786,7 @@ emit_setup_code() {
 # shellcheck disable=SC2034
 parse_setup_code() {
   local raw=$1 text
-  SC_IDX=''; SC_FRONTEND=''; SC_INBOUND=''; SC_LANES=(); SC_IRAN_IP=''; SC_SSH_PORT="$IRAN_SSH_PORT"
+  SC_IDX=''; SC_FRONTEND=''; SC_INBOUND=''; SC_CODE_VERSION=''; SC_LANES=(); SC_IRAN_IP=''; SC_SSH_PORT="$IRAN_SSH_PORT"
   SC_PAIR_ID=''; SC_PAIR_EXPIRY=''; SC_PAIR_HASH=''; SC_HOST_FP=''; SC_PAIR_KEY_B64=''
 
   text=$(printf '%s' "$raw" | tr -d '\r' | b64dec 2>/dev/null) || return 1
@@ -793,8 +794,11 @@ parse_setup_code() {
 
   local first
   first=$(printf '%s\n' "$text" | head -n1)
-  [[ $first == "STARPEED-TUNNEL-SETUP v$SETUP_CODE_VERSION" ]] || {
-    warn "unrecognised setup code header"; return 1; }
+  case $first in
+    'STARPEED-TUNNEL-SETUP v2') SC_CODE_VERSION=2 ;;
+    "STARPEED-TUNNEL-SETUP v$SETUP_CODE_VERSION") SC_CODE_VERSION=$SETUP_CODE_VERSION ;;
+    *) warn "unrecognised setup code header"; return 1 ;;
+  esac
 
   local line key val seen_f=0 seen_fe=0 seen_in=0 seen_l=0 seen_pair=0
   while IFS= read -r line; do
@@ -822,6 +826,7 @@ parse_setup_code() {
 
   (( seen_f && seen_fe && seen_in && seen_l == 4 && seen_pair == 5 )) || {
     warn "setup code is missing required fields"; return 1; }
+  [[ $SC_CODE_VERSION != 3 || $SC_INBOUND == 0 ]] || return 1
   (( SC_PAIR_EXPIRY >= $(date +%s) )) || { warn "setup code has expired"; return 1; }
 
   # No lane may collide with the frontend or with another lane.
@@ -1062,6 +1067,7 @@ apply_candidate() {
         && warn "rolled back to the previous working configuration" \
         || err "rollback also failed - inspect $SST_HC and $SST_BACKUP manually"
     else
+      rm -f -- "$SST_HC"
       err "no previous configuration to roll back to"
     fi
     return 1
@@ -1114,16 +1120,12 @@ check_frontend_port() {
   if state_valid "$idx" && [[ $(state_frontend "$idx") == "$port" ]]; then
     return 0
   fi
-  if port_in_use "$port"; then
-    if haproxy_listen_ports | grep -qx "$port"; then
-      warn "port $port is already bound by the live haproxy config"
-      return 0
-    fi
-    err "port $port is already in use by another process"
-    return 1
-  fi
   if state_allocated_ports | grep -qx "$port"; then
     err "port $port is already allocated to another tunnel"
+    return 1
+  fi
+  if port_in_use "$port"; then
+    err "port $port is already in use by another process"
     return 1
   fi
   return 0
@@ -1210,35 +1212,26 @@ menu_setup_iran() {
       lanes=$(state_lanes "$idx" | tr '\n' ' ')
       ok "$(t iran.kept "$idx")"
       info "  frontend : $frontend"
-      if [[ $inbound == 0 ]]; then
-        warn "this pre-pairing state is missing its foreign Xray port"
-        ask_port inbound "Existing Xray inbound port on the foreign server"
-        new_idx+=( "$idx" ); new_fe+=( "$frontend" ); new_in+=( "$inbound" ); new_lanes+=( "$lanes" )
-        info "  xray in  : $inbound"
-      else
-        info "  xray in  : $inbound"
-      fi
+      [[ $inbound == 0 ]] && info "  xray in  : selected on foreign server" || info "  xray in  : $inbound (legacy)"
       [[ $ADVANCED_STATUS == 1 ]] && info "  internal lanes: $lanes"
       continue
     fi
 
     step "$(t iran.foreign_title "$idx")"
-    ask_port frontend "$(t iran.frontend_prompt "$idx")"
-    ask_port inbound "Existing Xray inbound port on the foreign server"
-
-    if ! check_frontend_port "$idx" "$frontend"; then
-      err "frontend port $frontend is unusable; foreign #$idx not configured"
-      continue
-    fi
+    while :; do
+      ask_port frontend "$(t iran.frontend_prompt "$idx")"
+      check_frontend_port "$idx" "$frontend" && break
+      warn "choose another public frontend port for foreign #$idx"
+    done
 
     if ! lanes=$(allocate_lanes "$idx" "$LANE_SCAN_BASE"); then
       err "could not find 4 free lane ports for foreign #$idx"
-      continue
+      return 1
     fi
 
     ok "internal lane ports allocated automatically"
     [[ $ADVANCED_STATUS == 1 ]] && info "  internal lanes: $lanes"
-    new_idx+=( "$idx" ); new_fe+=( "$frontend" ); new_in+=( "$inbound" ); new_lanes+=( "$lanes" )
+    new_idx+=( "$idx" ); new_fe+=( "$frontend" ); new_in+=( 0 ); new_lanes+=( "$lanes" )
   done
 
   # --- configuration summary + confirmation ---------------------------------
@@ -1253,8 +1246,8 @@ menu_setup_iran() {
   done
   local k
   for k in "${!new_idx[@]}"; do
-    printf '  foreign #%s (new) : public tunnel %s, Xray port %s\n' \
-      "${new_idx[k]}" "${new_fe[k]}" "${new_in[k]}"
+    printf '  foreign #%s (new) : public tunnel %s, Xray port selected on foreign\n' \
+      "${new_idx[k]}" "${new_fe[k]}"
   done
   hr
   # Only gate on a confirmation when there is actually something new to apply;
@@ -1266,24 +1259,32 @@ menu_setup_iran() {
     fi
   fi
 
+  if (( ${#new_idx[@]} == 0 && $(foreign_count) == 0 )); then
+    err "no tunnel was configured; HAProxy was not reloaded"
+    return 1
+  fi
+
   # --- apply ----------------------------------------------------------------
   for k in "${!new_idx[@]}"; do
     # lanes were validated by allocate_lanes; split into positional args.
     local -a lane_words=()
     read -r -a lane_words <<<"${new_lanes[k]}"
-    write_state "${new_idx[k]}" "${new_fe[k]}" "${new_in[k]}" "${lane_words[@]}"
+    if ! write_state "${new_idx[k]}" "${new_fe[k]}" "${new_in[k]}" "${lane_words[@]}"; then
+      for idx in "${new_idx[@]}"; do rm -f -- "$(state_file "$idx")" "$(fragment_file "$idx")"; done
+      return 1
+    fi
     keep+=( "${new_idx[k]}" )
   done
 
   hr
   step "$(t iran.applying)"
   if ! rebuild_haproxy; then
-    err "HAProxy was not reconfigured. Any state written above is kept so you can retry."
+    for idx in "${new_idx[@]}"; do rm -f -- "$(state_file "$idx")" "$(fragment_file "$idx")"; done
+    err "HAProxy was not reconfigured; new tunnel state was removed"
     return 1
   fi
 
   set_role iran
-  ok "$(t iran.configured)"
 
   local f
   for f in $(configured_foreigns); do
@@ -1301,12 +1302,16 @@ menu_setup_iran() {
       info ""
       info "  $(t iran.code_header)"
       printf '  %s\n' "$code"
+    else
+      err "setup code for foreign #$f could not be generated; setup is incomplete"
+      return 1
     fi
     info ""
     info "  $(t iran.next_steps)"
   done
   info ""
   info "$(t iran.authorize_hint)"
+  ok "$(t iran.configured)"
   return 0
 }
 
@@ -1801,7 +1806,11 @@ menu_setup_foreign() {
     info "or '4) Tunnel Status' to view it without changing anything."
     return 1
   fi
-  if idx=$(matching_tunnel_id "$ip" "$SC_FRONTEND" "$SC_INBOUND" "$SC_IDX"); then
+  inbound=$SC_INBOUND
+  if [[ $inbound == 0 ]]; then
+    ask_port inbound "Existing Xray inbound port on this foreign server"
+  fi
+  if idx=$(matching_tunnel_id "$ip" "$SC_FRONTEND" "$inbound" "$SC_IDX"); then
     ok "matching tunnel #$idx found; retrying without creating a duplicate"
   else
     idx=$(next_tunnel_id) || { err "no free local tunnel ID; run orphan cleanup"; return 1; }
@@ -1815,7 +1824,7 @@ menu_setup_foreign() {
     info "  iran  : $(state_get "$idx" IRAN_IP 2>/dev/null || echo '?')"
     [[ $ADVANCED_STATUS == 1 ]] && info "  internal lanes: $(state_lanes "$idx" | tr '\n' ' ')"
     info "  xray  : $(state_inbound "$idx")"
-    [[ $(state_frontend "$idx") == "$SC_FRONTEND" && $(state_inbound "$idx") == "$SC_INBOUND" &&
+    [[ $(state_frontend "$idx") == "$SC_FRONTEND" && $(state_inbound "$idx") == "$inbound" &&
        $(state_lanes "$idx" | tr '\n' ' ') == "${SC_LANES[*]} " ]] || {
       err "existing foreign state differs; refusing to overwrite it"; return 1; }
     info "matching existing state; retrying idempotently"
@@ -1825,8 +1834,6 @@ menu_setup_foreign() {
     [[ $ip == "$SC_IRAN_IP" ]] || { err "Iran address does not match the setup code"; return 1; }
   fi
 
-  inbound=$SC_INBOUND
-  [[ $inbound != 0 ]] || { err "fresh zero-password setup code must include the Xray inbound port"; return 1; }
   sshport=$SC_SSH_PORT
   if ! tcp_forward_healthy "$ip" "$sshport"; then
     err "Iran SSH port $sshport is unreachable from this foreign server"
@@ -2723,7 +2730,7 @@ select_server_role() {
   local choice
   while :; do
     hr
-    printf 'Select this server role (no configuration is changed):\n'
+    printf 'StarSpeed Tunnel v%s — select this server role (no configuration is changed):\n' "$VERSION"
     printf '  1) Iran server — public frontend, HAProxy and setup code\n'
     printf '  2) Foreign server — Xray destination and reverse-SSH lanes\n'
     printf '  3) Exit\n'

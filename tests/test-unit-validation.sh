@@ -147,6 +147,7 @@ else
   t_fail "setup code is base64, so it survives copy/paste" "got: [$code]"
 fi
 decoded_code=$(printf '%s' "$code" | base64 -d 2>/dev/null || printf '%s' "$code" | openssl base64 -d -A)
+assert_contains "$decoded_code" "STARPEED-TUNNEL-SETUP v2" "legacy state still emits a v2 setup code"
 assert_contains "$decoded_code" "PAIR_EXPIRY=" "setup code carries an explicit expiry"
 assert_contains "$decoded_code" "IRAN_HOST_FINGERPRINT=SHA256:" "setup code pins Iran SSH identity"
 assert_contains "$decoded_code" "PAIR_KEY_B64=" "setup code carries the restricted one-time credential"
@@ -183,6 +184,16 @@ reject_code "expired pairing code rejected"       "$(sed 's/^PAIR_EXPIRY=.*/PAIR
 reject_code "non-base64 input rejected"           'not base64 at all !!!'
 reject_code "empty input rejected"                ''
 reject_code "lane with shell metacharacters rejected" "$(sed 's/^LANE1=.*/LANE1=$(id)/' <<<"$decoded_code" | b64enc)"
+
+# ---------------------------------------------------------------------------
+t_start "new Iran state emits a v3 code without an Xray destination"
+bash -c 'source "$1" --help >/dev/null; write_state 1 45438 0 46101 46102 46103 46104' _ "$SCRIPT" >/dev/null
+code=$(make_code 1)
+decoded_code=$(printf '%s' "$code" | base64 -d)
+assert_contains "$decoded_code" "STARPEED-TUNNEL-SETUP v3" "new setup code uses v3"
+assert_contains "$decoded_code" "INBOUND=0" "foreign Xray port is not chosen on Iran"
+parsed=$(CODE=$code bash -c 'source "$1" --help >/dev/null; parse_setup_code "$CODE"; printf "%s:%s" "$SC_CODE_VERSION" "$SC_INBOUND"' _ "$SCRIPT" 2>&1)
+assert_eq "$parsed" "3:0" "foreign parser accepts the new code"
 
 # ---------------------------------------------------------------------------
 t_start "port allocation"

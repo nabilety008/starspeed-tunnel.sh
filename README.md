@@ -68,13 +68,13 @@ that ID owns its state, pinned host key, lane key and four systemd units.
 ## Configuration guide
 
 1. On a new Iran server run the normal installer/command, choose
-   `1) Iran server`, then `1) Setup Iran Server`. Enter the public tunnel port and the
-   existing foreign Xray inbound port, then copy the generated setup code.
+   `1) Iran server`, then `1) Setup Iran Server`. Enter only the number of
+   foreign servers and one public tunnel port for each, then copy each setup code.
    Internal lane ports are allocated automatically and are never user inputs.
 2. On the fixed foreign server choose `2) Foreign server` on first run, then
-   `1) Create New Tunnel` and enter only the
-   Iran IP/hostname and the one-time setup code. The code expires after ten
-   minutes and is bound to the Iran slot, ports and SSH identity. Local IDs
+   `1) Create New Tunnel` and enter the Iran IP/hostname, one-time setup code,
+   and this server's existing Xray inbound port. The code expires after ten
+   minutes and is bound to the Iran slot, public/lane ports and SSH identity. Local IDs
    are allocated separately, so a later Iran server can reuse Iran slot 1.
 3. The tool verifies the SSH host key, enrolls a dedicated lane key through a
    forced command with no shell access, starts only that tunnel's lanes, and verifies the reverse listeners, HAProxy,
@@ -84,6 +84,9 @@ that ID owns its state, pinned host key, lane key and four systemd units.
    and host pin, but cannot remove files on an inaccessible Iran server.
    Use `6) Cleanup Orphaned Services` for leftover local resources.
 
+SSH control and four lane ports are managed automatically. Occupied public
+ports are re-prompted. Existing v2 setup codes with an embedded Xray port
+remain accepted; new v3 codes leave that choice to the foreign server.
 The Xray inbound must already exist and be listening. The setup code contains
 a short-lived pairing credential: keep it private and obtain a fresh code if
 it expires. The panel subscription must point to the **Iran public frontend**,

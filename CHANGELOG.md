@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.2 — 2026-11-30
+
+- Iran setup now asks only for foreign count and one public frontend port per foreign; the foreign selects its local Xray inbound port.
+- New v3 setup codes carry an unset inbound, while existing v2 codes and tunnel state remain compatible.
+- Occupied frontend ports are re-prompted; aborted setup does not activate an empty HAProxy configuration or report success.
+- The first-run role menu displays the actual StarSpeed script version.
+
 ## 1.2.1 — 2026-11-30
 
 - Fixed fresh-host role detection: choose Iran or Foreign before a tunnel setup menu appears.

@@ -175,13 +175,13 @@ run_sst() {
 }
 
 # Answer sequence for menu "1) Setup Iran Server".
-#   iran_answers 1 45438 45438 -> public tunnel and foreign Xray port
+#   iran_answers 1 45438 -> one public tunnel port; Xray is selected abroad
 # A trailing "y" answers the configuration-summary confirmation that runs
 # immediately before anything is applied.
 iran_answers() {
   local count=$1; shift
   printf '1\n%s\n' "$count"   # menu selection, then total number of foreigns
-  printf '%s\n' "$@"          # public frontend/Xray pairs for new foreigns
+  printf '%s\n' "$@"          # one public frontend per new foreign
   printf 'y\n'                # confirm the summary before apply
 }
 
